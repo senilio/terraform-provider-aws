@@ -5,11 +5,20 @@ package eks_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/YakDriver/regexache"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eks/types"
+	"github.com/google/go-cmp/cmp"
+	"github.com/hashicorp/aws-sdk-go-base/v2/servicemocks"
+	"github.com/hashicorp/go-cty/cty"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	sdkacctest "github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
@@ -17,6 +26,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-provider-aws/internal/acctest"
 	tfknownvalue "github.com/hashicorp/terraform-provider-aws/internal/acctest/knownvalue"
+	"github.com/hashicorp/terraform-provider-aws/internal/conns"
 	"github.com/hashicorp/terraform-provider-aws/internal/retry"
 	tfeks "github.com/hashicorp/terraform-provider-aws/internal/service/eks"
 	"github.com/hashicorp/terraform-provider-aws/names"
@@ -24,6 +34,155 @@ import (
 
 func init() {
 	acctest.RegisterServiceErrorCheckFunc(names.EKSServiceID, testAccErrorCheckSkip)
+}
+
+func TestNodeGroupUpdateVersion(t *testing.T) {
+	t.Parallel()
+
+	const (
+		nodeGroupPath = "/clusters/cluster/node-groups/group"
+		release       = "1.28.0-0ab4fab4"
+		newRelease    = "1.30.0-ca9b9399"
+	)
+	type versionUpdate struct {
+		Version        *string `json:"version"`
+		ReleaseVersion *string `json:"releaseVersion"`
+	}
+
+	testCases := map[string]struct {
+		version           string
+		plannedRelease    string
+		configuredRelease cty.Value
+		templateVersion   string
+		want              versionUpdate
+	}{
+		"pinned Kubernetes upgrade": {
+			version: "1.31", plannedRelease: release, configuredRelease: cty.StringVal(release), templateVersion: "1",
+			want: versionUpdate{Version: aws.String("1.31"), ReleaseVersion: aws.String(release)},
+		},
+		"unpinned Kubernetes upgrade": {
+			version: "1.31", plannedRelease: release, configuredRelease: cty.NullVal(cty.String), templateVersion: "1",
+			want: versionUpdate{Version: aws.String("1.31")},
+		},
+		"empty configured release with prior release retained in plan": {
+			version: "1.31", plannedRelease: release, configuredRelease: cty.StringVal(""), templateVersion: "1",
+			want: versionUpdate{Version: aws.String("1.31")},
+		},
+		"release-only update": {
+			version: "1.30", plannedRelease: newRelease, configuredRelease: cty.StringVal(newRelease), templateVersion: "1",
+			want: versionUpdate{ReleaseVersion: aws.String(newRelease)},
+		},
+		"launch-template-only update": {
+			version: "1.30", plannedRelease: release, configuredRelease: cty.NullVal(cty.String), templateVersion: "2",
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var updates atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var response string
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == nodeGroupPath+"/update-version":
+					updates.Add(1)
+					var got versionUpdate
+					if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+						t.Errorf("decoding UpdateNodegroupVersion request: %s", err)
+						http.Error(w, "invalid version update", http.StatusBadRequest)
+						return
+					}
+					if diff := cmp.Diff(testCase.want, got); diff != "" {
+						t.Errorf("UpdateNodegroupVersion request fields (-want +got):\n%s", diff)
+					}
+					response = `{"update":{"id":"update-id"}}`
+				case r.Method == http.MethodGet && r.URL.Path == "/clusters/cluster/updates/update-id":
+					response = `{"update":{"id":"update-id","status":"Successful"}}`
+				case r.Method == http.MethodGet && r.URL.Path == nodeGroupPath:
+					response = `{"nodegroup":{"clusterName":"cluster","nodegroupName":"group","status":"ACTIVE"}}`
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if _, err := fmt.Fprint(w, response); err != nil {
+					t.Errorf("writing response: %s", err)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			ctx := t.Context()
+			client := new(conns.AWSClient)
+			client.SetHTTPClient(ctx, server.Client())
+			client.SetServicePackages(ctx, map[string]conns.ServicePackage{names.EKS: tfeks.ServicePackage(ctx)})
+			providerConfig := conns.Config{
+				AccessKey:               servicemocks.MockStaticAccessKey,
+				SecretKey:               servicemocks.MockStaticSecretKey,
+				Region:                  "us-west-2", //lintignore:AWSAT003
+				SkipCredsValidation:     true,
+				SkipRequestingAccountId: true,
+				Endpoints:               map[string]string{names.EKS: server.URL},
+			}
+			if _, diags := providerConfig.ConfigureProvider(ctx, client); diags.HasError() {
+				t.Fatalf("configuring EKS client: %v", diags)
+			}
+
+			res := tfeks.ResourceNodeGroup()
+			nodeGroupValue := func(version, release, templateVersion string) cty.Value {
+				value, err := res.CoreConfigSchema().CoerceValue(cty.ObjectVal(map[string]cty.Value{
+					names.AttrID:          cty.StringVal("cluster:group"),
+					names.AttrClusterName: cty.StringVal("cluster"),
+					"node_group_name":     cty.StringVal("group"),
+					"node_role_arn":       cty.StringVal("arn:aws:iam::123456789012:role/node"), //lintignore:AWSAT005
+					names.AttrSubnetIDs:   cty.SetVal([]cty.Value{cty.StringVal("subnet-0123456789abcdef0")}),
+					names.AttrVersion:     cty.StringVal(version),
+					"instance_types":      cty.ListVal([]cty.Value{cty.StringVal("m5.large")}),
+					"release_version":     cty.StringVal(release),
+					"scaling_config": cty.TupleVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+						"desired_size": cty.NumberIntVal(1),
+						"max_size":     cty.NumberIntVal(1),
+						"min_size":     cty.NumberIntVal(1),
+					})}),
+					names.AttrLaunchTemplate: cty.TupleVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+						names.AttrID:      cty.StringVal("lt-06c1e885a617e4088"),
+						names.AttrVersion: cty.StringVal(templateVersion),
+					})}),
+				}))
+				if err != nil {
+					t.Fatalf("building node group value: %s", err)
+				}
+				return value
+			}
+			prior := nodeGroupValue("1.30", release, "1")
+			planned := nodeGroupValue(testCase.version, testCase.plannedRelease, testCase.templateVersion)
+			config := planned.AsValueMap()
+			config[names.AttrID] = cty.NullVal(cty.String)
+			config["release_version"] = testCase.configuredRelease
+			if testCase.templateVersion != "1" {
+				config[names.AttrVersion] = cty.NullVal(cty.String)
+			}
+
+			diff, err := schema.DiffFromValues(ctx, prior, planned, cty.ObjectVal(config), res)
+			if err != nil {
+				t.Fatalf("building node group diff: %s", err)
+			}
+			if diff == nil || diff.Empty() || diff.RequiresNew() {
+				t.Fatal("expected an in-place node group update")
+			}
+			state, err := res.ShimInstanceStateFromValue(prior)
+			if err != nil {
+				t.Fatalf("building prior node group state: %s", err)
+			}
+			if _, diags := res.Apply(client.RequestContext(ctx), state, diff, client); diags.HasError() {
+				t.Fatalf("applying node group update: %v", diags)
+			}
+			if got := updates.Load(); got != 1 {
+				t.Errorf("UpdateNodegroupVersion called %d times, want 1", got)
+			}
+		})
+	}
 }
 
 func checkNodeGroupARN(clusterName, nodeGroupName string) knownvalue.Check {

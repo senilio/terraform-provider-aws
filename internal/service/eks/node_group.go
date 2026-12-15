@@ -568,8 +568,13 @@ func resourceNodeGroupUpdate(ctx context.Context, d *schema.ResourceData, meta a
 			}
 		}
 
-		if v, ok := d.GetOk("release_version"); ok && d.HasChange("release_version") {
-			input.ReleaseVersion = aws.String(v.(string))
+		if v, ok := d.GetOk("release_version"); ok && d.HasChanges("release_version", names.AttrVersion) {
+			// A release recorded in state for an unpinned node group may be incompatible with the new Kubernetes version.
+			if config := d.GetRawConfig(); config.IsKnown() && !config.IsNull() {
+				if release := config.GetAttr("release_version"); release.IsKnown() && !release.IsNull() && release.AsString() != "" {
+					input.ReleaseVersion = aws.String(v.(string))
+				}
+			}
 		}
 
 		if v, ok := d.GetOk(names.AttrVersion); ok && d.HasChange(names.AttrVersion) {

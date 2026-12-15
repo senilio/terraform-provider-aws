@@ -1,0 +1,5 @@
+kind: bug
+time: 2026-12-15T10:36:10.051508+01:00
+custom:
+    Body: Fix configured `release_version` not being sent when `version` is updated
+    Impact: resource/aws_eks_node_group
